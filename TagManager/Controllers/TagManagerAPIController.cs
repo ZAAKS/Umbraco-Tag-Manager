@@ -101,9 +101,13 @@ namespace Umbraco_Tag_Manager.Controllers
             try
             {
                 using var scope = _scopeProvider.CreateScope();
+                var q = new TagSql(scope);
 
-                var query = new Sql().Select("[group] FROM cmsTags GROUP BY [group] ORDER BY [group]");
-                var tagGroups = scope.Database.Fetch<dynamic>(query);
+                var groups = scope.Database.Fetch<string>(
+                    $"SELECT {q.Group} FROM {q.Tags} GROUP BY {q.Group} ORDER BY {q.Group}");
+
+                // Same JSON as before ({ "group": … }), independent of how the database spells column names.
+                var tagGroups = groups.Select(g => new { group = g }).ToList();
 
                 scope.Complete();
                 return Ok(tagGroups);
@@ -128,17 +132,23 @@ namespace Umbraco_Tag_Manager.Controllers
             try
             {
                 using var scope = _scopeProvider.CreateScope();
+                var q = new TagSql(scope);
 
                 var query = new Sql(
-                    "SELECT id, tag, [group], COUNT(tagId) AS noTaggedNodes " +
-                    "FROM cmsTags " +
-                    "LEFT JOIN cmsTagRelationship ON cmsTags.id = cmsTagRelationship.tagId " +
-                    "WHERE [group] = @0 " +
-                    "GROUP BY tag, id, [group] " +
-                    "ORDER BY tag",
+                    $"SELECT {q.Tags}.{q.Id}, {q.Tag}, {q.Group}, COUNT({q.TagId}) AS noTaggedNodes " +
+                    $"FROM {q.Tags} " +
+                    $"LEFT JOIN {q.Relations} ON {q.Tags}.{q.Id} = {q.Relations}.{q.TagId} " +
+                    $"WHERE {q.Group} = @0 " +
+                    $"GROUP BY {q.Tag}, {q.Tags}.{q.Id}, {q.Group} " +
+                    $"ORDER BY {q.Tag}",
                     groupName);
 
-                var tags = scope.Database.Fetch<dynamic>(query);
+                var rows = scope.Database.Fetch<CmsTags>(query);
+
+                // Same JSON as before, independent of how the database spells column names.
+                var tags = rows
+                    .Select(t => new { id = t.Id, tag = t.Tag, group = t.Group, noTaggedNodes = t.NoTaggedNodes })
+                    .ToList();
 
                 scope.Complete();
                 return Ok(tags);
@@ -214,8 +224,9 @@ namespace Umbraco_Tag_Manager.Controllers
 
                 using (var scope = _scopeProvider.CreateScope())
                 {
+                    var q = new TagSql(scope);
                     var relationshipsDeleted = scope.Database.Execute(
-                        "DELETE FROM cmsTagRelationship WHERE tagId = @0", tag.Id);
+                        $"DELETE FROM {q.Relations} WHERE {q.TagId} = @0", tag.Id);
 
                     _logger.LogInformation(
                         "Deleted {Count} tag relationship(s) for tag ID {TagId}",
@@ -227,8 +238,9 @@ namespace Umbraco_Tag_Manager.Controllers
                 int rowsDeleted;
                 using (var scope = _scopeProvider.CreateScope())
                 {
+                    var q = new TagSql(scope);
                     rowsDeleted = scope.Database.Execute(
-                        "DELETE FROM cmsTags WHERE id = @0", tag.Id);
+                        $"DELETE FROM {q.Tags} WHERE {q.Id} = @0", tag.Id);
 
                     scope.Complete();
                 }
@@ -259,13 +271,15 @@ namespace Umbraco_Tag_Manager.Controllers
 
         private CmsTags FetchTagRow(IScope scope, int tagId)
         {
-            var query = new Sql().Select(
-                "id, tag, [group], propertytypeid, " +
-                "COUNT(tagId) AS noTaggedNodes " +
-                "FROM cmsTags " +
-                "LEFT JOIN cmsTagRelationship ON cmsTags.id = cmsTagRelationship.tagId " +
-                $"WHERE cmsTags.Id = {tagId} " +
-                "GROUP BY tag, id, [group], propertytypeid");
+            var q = new TagSql(scope);
+            var query = new Sql(
+                $"SELECT {q.Tags}.{q.Id}, {q.Tag}, {q.Group}, {q.PropertyTypeId}, " +
+                $"COUNT({q.TagId}) AS noTaggedNodes " +
+                $"FROM {q.Tags} " +
+                $"LEFT JOIN {q.Relations} ON {q.Tags}.{q.Id} = {q.Relations}.{q.TagId} " +
+                $"WHERE {q.Tags}.{q.Id} = @0 " +
+                $"GROUP BY {q.Tag}, {q.Tags}.{q.Id}, {q.Group}, {q.PropertyTypeId}",
+                tagId);
 
             return scope.Database.Fetch<CmsTags>(query).FirstOrDefault();
         }
@@ -281,21 +295,17 @@ namespace Umbraco_Tag_Manager.Controllers
             try
             {
                 using var scope = _scopeProvider.CreateScope();
+                var q = new TagSql(scope);
 
                 var groupName = scope.Database.Single<string>(
-                    new Sql().Select($"[group] FROM cmsTags WHERE id = {tagId}"));
+                    $"SELECT {q.Group} FROM {q.Tags} WHERE {q.Id} = @0", tagId);
 
-                var rows = scope.Database.Fetch<dynamic>(
-                    new Sql().Select($"id, tag FROM cmsTags WHERE [group] = '{groupName}' ORDER BY tag"));
+                var options = scope.Database.Fetch<PlainPair>(
+                    $"SELECT {q.Id}, {q.Tag} FROM {q.Tags} WHERE {q.Group} = @0 ORDER BY {q.Tag}", groupName);
 
-                var options = new List<PlainPair>();
-                foreach (var row in rows)
-                {
-                    var pair = new PlainPair { Id = Convert.ToInt32(row.Id), Tag = row.Tag };
-                    options.Add(pair);
-                    if (row.Id == tagId)
-                        result.SelectedItem = pair;
-                }
+                var selected = options.FirstOrDefault(pair => pair.Id == tagId);
+                if (selected != null)
+                    result.SelectedItem = selected;
 
                 result.Options = options;
                 scope.Complete();
@@ -316,20 +326,7 @@ namespace Umbraco_Tag_Manager.Controllers
             {
                 using var scope = _scopeProvider.CreateScope();
 
-                var rows = scope.Database.Fetch<dynamic>(
-                    new Sql().Select("nodeId, propertyTypeId").From("cmsTagRelationship")
-                             .Where($"tagID = {tagId}"));
-
-                var grouped = new Dictionary<int, List<int>>();
-                foreach (var row in rows)
-                {
-                    int nodeId = (int)row.nodeId;
-                    int ptId = (int)row.propertyTypeId;
-                    if (!grouped.ContainsKey(nodeId))
-                        grouped[nodeId] = new List<int>();
-                    if (!grouped[nodeId].Contains(ptId))
-                        grouped[nodeId].Add(ptId);
-                }
+                var grouped = GetRelationshipPropertyTypeIds(scope, tagId);
 
                 foreach (var kv in grouped)
                 {
@@ -364,20 +361,7 @@ namespace Umbraco_Tag_Manager.Controllers
             {
                 using var scope = _scopeProvider.CreateScope();
 
-                var rows = scope.Database.Fetch<dynamic>(
-                    new Sql().Select("nodeId, propertyTypeId").From("cmsTagRelationship")
-                             .Where($"tagID = {tagId}"));
-
-                var grouped = new Dictionary<int, List<int>>();
-                foreach (var row in rows)
-                {
-                    int nodeId = (int)row.nodeId;
-                    int ptId = (int)row.propertyTypeId;
-                    if (!grouped.ContainsKey(nodeId))
-                        grouped[nodeId] = new List<int>();
-                    if (!grouped[nodeId].Contains(ptId))
-                        grouped[nodeId].Add(ptId);
-                }
+                var grouped = GetRelationshipPropertyTypeIds(scope, tagId);
 
                 foreach (var kv in grouped)
                 {
@@ -404,6 +388,27 @@ namespace Umbraco_Tag_Manager.Controllers
             return mediaItems;
         }
 
+        /// <summary>
+        /// Property-type IDs per node that carry the given tag, from cmsTagRelationship.
+        /// </summary>
+        private static Dictionary<int, List<int>> GetRelationshipPropertyTypeIds(IScope scope, int tagId)
+        {
+            var q = new TagSql(scope);
+            var rows = scope.Database.Fetch<TagRelationshipRow>(
+                $"SELECT {q.NodeId}, {q.PropertyTypeId} FROM {q.Relations} WHERE {q.TagId} = @0", tagId);
+
+            var grouped = new Dictionary<int, List<int>>();
+            foreach (var row in rows)
+            {
+                if (!grouped.ContainsKey(row.NodeId))
+                    grouped[row.NodeId] = new List<int>();
+                if (!grouped[row.NodeId].Contains(row.PropertyTypeId))
+                    grouped[row.NodeId].Add(row.PropertyTypeId);
+            }
+
+            return grouped;
+        }
+
         // -----------------------------------------------------------------------
         // Save Helpers
         // -----------------------------------------------------------------------
@@ -414,8 +419,9 @@ namespace Umbraco_Tag_Manager.Controllers
         /// </summary>
         private int CreateTag(IScope scope, CmsTags tag)
         {
+            var q = new TagSql(scope);
             var existing = scope.Database.FirstOrDefault<CmsTags>(
-                "SELECT * FROM cmsTags WHERE tag = @0 AND [group] = @1", tag.Tag, tag.Group);
+                $"SELECT * FROM {q.Tags} WHERE {q.Tag} = @0 AND {q.Group} = @1", tag.Tag, tag.Group);
 
             if (existing != null)
             {
@@ -426,12 +432,12 @@ namespace Umbraco_Tag_Manager.Controllers
             }
 
             var rows = scope.Database.Execute(
-                "INSERT INTO cmsTags (tag, [group]) VALUES (@0, @1)", tag.Tag, tag.Group);
+                $"INSERT INTO {q.Tags} ({q.Tag}, {q.Group}) VALUES (@0, @1)", tag.Tag, tag.Group);
 
             if (rows > 0)
             {
                 var created = scope.Database.FirstOrDefault<CmsTags>(
-                    "SELECT * FROM cmsTags WHERE tag = @0 AND [group] = @1", tag.Tag, tag.Group);
+                    $"SELECT * FROM {q.Tags} WHERE {q.Tag} = @0 AND {q.Group} = @1", tag.Tag, tag.Group);
 
                 if (created != null)
                 {
@@ -453,13 +459,14 @@ namespace Umbraco_Tag_Manager.Controllers
         {
             try
             {
+                var q = new TagSql(scope);
                 var oldTag = scope.Database.FirstOrDefault<CmsTags>(
-                    "SELECT * FROM cmsTags WHERE id = @0", tag.Id);
+                    $"SELECT * FROM {q.Tags} WHERE {q.Id} = @0", tag.Id);
 
                 var oldTagName = oldTag?.Tag ?? string.Empty;
 
                 var rows = scope.Database.Execute(
-                    "UPDATE cmsTags SET tag = @0 WHERE id = @1", tag.Tag, tag.Id);
+                    $"UPDATE {q.Tags} SET {q.Tag} = @0 WHERE {q.Id} = @1", tag.Tag, tag.Id);
 
                 bool isMerging = rows == 1
                     && tag.TagsInGroup?.SelectedItem != null
@@ -473,17 +480,17 @@ namespace Umbraco_Tag_Manager.Controllers
                     var targetId = tag.TagsInGroup.SelectedItem.Id;
 
                     scope.Database.Execute(
-                        "UPDATE cmsTagRelationship " +
-                        "SET tagID = @0 " +
-                        "WHERE tagID = @1 " +
-                        "AND nodeId NOT IN (SELECT nodeId FROM cmsTagRelationship WHERE tagId = @0)",
+                        $"UPDATE {q.Relations} " +
+                        $"SET {q.TagId} = @0 " +
+                        $"WHERE {q.TagId} = @1 " +
+                        $"AND {q.NodeId} NOT IN (SELECT {q.NodeId} FROM {q.Relations} WHERE {q.TagId} = @0)",
                         targetId, tag.Id);
 
                     scope.Database.Execute(
-                        "DELETE FROM cmsTagRelationship WHERE tagId = @0", tag.Id);
+                        $"DELETE FROM {q.Relations} WHERE {q.TagId} = @0", tag.Id);
 
                     scope.Database.Execute(
-                        "DELETE FROM cmsTags WHERE id = @0", tag.Id);
+                        $"DELETE FROM {q.Tags} WHERE {q.Id} = @0", tag.Id);
 
                     _logger.LogInformation(
                         "Merged tag ID {SourceId} into tag ID {TargetId}", tag.Id, targetId);
@@ -703,5 +710,49 @@ namespace Umbraco_Tag_Manager.Controllers
                 property.SetValue(
                     currentTags.Count > 0 ? _jsonSerializer.Serialize(currentTags) : string.Empty);
          }
+
+        // -----------------------------------------------------------------------
+        // SQL Helpers
+        // -----------------------------------------------------------------------
+
+        /// <summary>
+        /// The tag tables' names, quoted by the configured database's syntax provider:
+        /// [x] on SQL Server, "x" on SQLite and PostgreSQL. PostgreSQL folds unquoted names
+        /// to lower case, so cmsTags or tagId only resolve when quoted.
+        /// </summary>
+        private sealed class TagSql
+        {
+            public TagSql(IScope scope)
+            {
+                var syntax = scope.SqlContext.SqlSyntax;
+                Tags = syntax.GetQuotedTableName("cmsTags");
+                Relations = syntax.GetQuotedTableName("cmsTagRelationship");
+                Id = syntax.GetQuotedColumnName("id");
+                Tag = syntax.GetQuotedColumnName("tag");
+                Group = syntax.GetQuotedColumnName("group");
+                TagId = syntax.GetQuotedColumnName("tagId");
+                NodeId = syntax.GetQuotedColumnName("nodeId");
+                PropertyTypeId = syntax.GetQuotedColumnName("propertyTypeId");
+            }
+
+            public string Tags { get; }
+            public string Relations { get; }
+            public string Id { get; }
+            public string Tag { get; }
+            public string Group { get; }
+            public string TagId { get; }
+            public string NodeId { get; }
+            public string PropertyTypeId { get; }
+        }
+
+        /// <summary>A row of cmsTagRelationship; public so NPoco can map it.</summary>
+        public sealed class TagRelationshipRow
+        {
+            /// <summary>The tagged content or media node.</summary>
+            public int NodeId { get; set; }
+
+            /// <summary>The property type that holds the tag.</summary>
+            public int PropertyTypeId { get; set; }
+        }
     }
 }
